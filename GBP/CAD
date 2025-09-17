@@ -1,0 +1,242 @@
+"""
+gbpcad_bot.py
+Simple GBP/CAD direction predictor (BUY / SELL / HOLD).
+
+Usage:
+  1) pip install -r requirements.txt
+  2) python gbpcad_bot.py --mode train     # download data, train model, save model.pkl
+  3) python gbpcad_bot.py --mode predict   # load model, fetch latest data, print signal
+  4) python gbpcad_bot.py --mode backtest  # simple backtest and metrics
+
+Notes:
+ - Uses yfinance to get GBP/CAD: ticker 'GBPCAD=X'
+ - Model: RandomForestClassifier (scikit-learn)
+ - No live trading included (add your broker API and safety checks yourself).
+"""
+
+import argparse
+import os
+import joblib
+import numpy as np
+import pandas as pd
+import yfinance as yf
+from sklearn.ensemble import RandomForestClassifier
+from sklearn.model_selection import train_test_split
+from sklearn.metrics import classification_report, accuracy_score, confusion_matrix
+
+MODEL_PATH = "model.pkl"
+TICKER = "GBPCAD=X"   # GBP/CAD on Yahoo Finance
+
+
+# -------------------------
+# Feature engineering
+# -------------------------
+def add_technical_indicators(df):
+    df = df.copy()
+    # Simple moving averages
+    df["SMA5"] = df["Close"].rolling(5).mean()
+    df["SMA20"] = df["Close"].rolling(20).mean()
+    df["SMA50"] = df["Close"].rolling(50).mean()
+
+    # Exponential moving averages
+    df["EMA12"] = df["Close"].ewm(span=12, adjust=False).mean()
+    df["EMA26"] = df["Close"].ewm(span=26, adjust=False).mean()
+
+    # Momentum
+    df["ROC"] = df["Close"].pct_change(5)
+
+    # RSI (14)
+    delta = df["Close"].diff()
+    up = delta.clip(lower=0)
+    down = -1 * delta.clip(upper=0)
+    ma_up = up.rolling(14).mean()
+    ma_down = down.rolling(14).mean()
+    rs = ma_up / (ma_down + 1e-9)
+    df["RSI14"] = 100 - (100 / (1 + rs))
+
+    # Bollinger Band width
+    df["BB_std20"] = df["Close"].rolling(20).std()
+    df["BB_upper"] = df["SMA20"] + 2 * df["BB_std20"]
+    df["BB_lower"] = df["SMA20"] - 2 * df["BB_std20"]
+    df["BB_width"] = (df["BB_upper"] - df["BB_lower"]) / df["SMA20"]
+
+    # Lagged returns
+    df["ret1"] = df["Close"].pct_change(1)
+    df["ret3"] = df["Close"].pct_change(3)
+    df["ret7"] = df["Close"].pct_change(7)
+
+    # Drop rows with NaN features
+    df = df.dropna()
+    return df
+
+
+# -------------------------
+# Label generation (target)
+# -------------------------
+def make_labels(df, horizon=1, threshold=0.000):  # threshold for ignoring tiny moves
+    """
+    Create labels:
+      1 -> BUY (price rises by more than threshold over horizon)
+     -1 -> SELL (price falls by more than threshold)
+      0 -> HOLD (otherwise)
+    """
+    df = df.copy()
+    df["future_close"] = df["Close"].shift(-horizon)
+    df["future_ret"] = (df["future_close"] - df["Close"]) / df["Close"]
+    conditions = [
+        df["future_ret"] > threshold,
+        df["future_ret"] < -threshold,
+    ]
+    choices = [1, -1]
+    df["label"] = np.select(conditions, choices, default=0)
+    df = df.dropna(subset=["label"])
+    df["label"] = df["label"].astype(int)
+    return df
+
+
+# -------------------------
+# Data download / prepare
+# -------------------------
+def get_data(period="5y", interval="1d"):
+    """
+    Download historical OHLCV for GBP/CAD from Yahoo via yfinance.
+    period: '1y','5y','10y' etc. interval: '1d','1h', '1m' (1m may be restricted)
+    """
+    print(f"Downloading {TICKER} data (period={period}, interval={interval})...")
+    data = yf.download(TICKER, period=period, interval=interval, progress=False)
+    if data.empty:
+        raise RuntimeError("No data downloaded. Check internet or ticker availability.")
+    data = data.rename(columns={"Adj Close": "Close"})
+    # Keep Close, Open, High, Low, Volume
+    data = data[["Open", "High", "Low", "Close", "Volume"]]
+    return data
+
+
+# -------------------------
+# Training
+# -------------------------
+def train_and_save_model(df, model_path=MODEL_PATH):
+    df = add_technical_indicators(df)
+    df = make_labels(df, horizon=1, threshold=0.0005)  # ~0.05% threshold
+    feature_cols = [
+        "SMA5","SMA20","SMA50","EMA12","EMA26",
+        "ROC","RSI14","BB_width","ret1","ret3","ret7",
+        "Volume"
+    ]
+    X = df[feature_cols]
+    y = df["label"]
+
+    # Split preserving time order: use the most recent 20% as test
+    split_idx = int(len(X) * 0.8)
+    X_train, X_test = X.iloc[:split_idx], X.iloc[split_idx:]
+    y_train, y_test = y.iloc[:split_idx], y.iloc[split_idx:]
+
+    clf = RandomForestClassifier(n_estimators=200, random_state=42, n_jobs=-1)
+    print("Training RandomForest...")
+    clf.fit(X_train, y_train)
+
+    # Eval
+    preds = clf.predict(X_test)
+    print("Backtest / Test set results:")
+    print("Accuracy:", accuracy_score(y_test, preds))
+    print(classification_report(y_test, preds, digits=4))
+    print("Confusion matrix:\n", confusion_matrix(y_test, preds))
+
+    # Save model and feature list
+    joblib.dump({"model": clf, "features": feature_cols}, model_path)
+    print(f"Model saved to {model_path}")
+    return clf, feature_cols
+
+
+# -------------------------
+# Predict / Signal
+# -------------------------
+def predict_signal(model_path=MODEL_PATH, period="180d"):
+    # Load model
+    if not os.path.exists(model_path):
+        raise FileNotFoundError(f"Model not found at {model_path}. Run --mode train first.")
+    data = joblib.load(model_path)
+    clf = data["model"]
+    features = data["features"]
+
+    # Fetch latest small window to compute features (we need at least 50 rows)
+    df = get_data(period=period)
+    df = add_technical_indicators(df)
+    latest = df.iloc[-1:]
+    X_latest = latest[features]
+    pred = clf.predict(X_latest)[0]
+    proba = clf.predict_proba(X_latest)[0] if hasattr(clf, "predict_proba") else None
+
+    label_map = {1: "BUY", -1: "SELL", 0: "HOLD"}
+    print("Latest close:", float(latest["Close"].iloc[0]))
+    print("Signal:", label_map[pred])
+    if proba is not None:
+        # print probabilities aligned to classes
+        classes = clf.classes_
+        probs = {classes[i]: float(proba[i]) for i in range(len(classes))}
+        print("Probabilities (class:prob):", probs)
+    return pred, proba
+
+
+# -------------------------
+# Simple backtest (naive)
+# -------------------------
+def simple_backtest(model_path=MODEL_PATH, period="5y"):
+    # Load model
+    if not os.path.exists(model_path):
+        raise FileNotFoundError(f"Model not found at {model_path}. Run --mode train first.")
+    data = joblib.load(model_path)
+    clf = data["model"]
+    features = data["features"]
+
+    df = get_data(period=period)
+    df = add_technical_indicators(df)
+    df = make_labels(df, horizon=1, threshold=0.0005)
+
+    X = df[features]
+    preds = clf.predict(X)
+
+    # Strategy: go long when pred==1, short when pred==-1, flat when 0
+    # Simulate simple returns: next-day close / today close - 1 equals label's future_ret (already computed earlier)
+    # We'll approximate P&L by applying returns when in position:
+    df = df.iloc[:len(preds)].copy()
+    df["pred"] = preds
+    df["strategy_ret"] = 0.0
+    # When pred==1, take future_ret; when pred==-1, take -future_ret; when 0 -> 0
+    df.loc[df["pred"] == 1, "strategy_ret"] = df.loc[df["pred"] == 1, "future_ret"]
+    df.loc[df["pred"] == -1, "strategy_ret"] = -df.loc[df["pred"] == -1, "future_ret"]
+    df["cum_strategy"] = (1 + df["strategy_ret"]).cumprod() - 1
+    df["cum_buy_hold"] = (1 + df["future_ret"]).cumprod() - 1  # unrealistic baseline but quick
+
+    total_strat = df["cum_strategy"].iloc[-1]
+    total_bh = df["cum_buy_hold"].iloc[-1]
+    print(f"Strategy cumulative return (approx): {total_strat:.4f}")
+    print(f"Baseline cumulative (approx): {total_bh:.4f}")
+    # Basic metrics
+    print("Number of BUY signals:", int((df['pred'] == 1).sum()))
+    print("Number of SELL signals:", int((df['pred'] == -1).sum()))
+    return df
+
+
+# -------------------------
+# CLI
+# -------------------------
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--mode", choices=["train", "predict", "backtest"], default="predict",
+                        help="train | predict | backtest")
+    parser.add_argument("--period", default="5y", help="Data period for train / backtest / predict (yfinance format)")
+    args = parser.parse_args()
+
+    if args.mode == "train":
+        df = get_data(period=args.period)
+        train_and_save_model(df)
+    elif args.mode == "predict":
+        predict_signal(period=args.period)
+    elif args.mode == "backtest":
+        simple_backtest(period=args.period)
+    else:
+        print("Unknown mode")
+
+if __name__ == "__main__":
+    main()
